@@ -152,7 +152,8 @@ test('座位齐 (both): 左栏图标 + main 整页 + 右侧栏 tab 两段式', a
       { name: 'sidebar.right.pane.tab', key: 'luwi-dsh-sync/panel' },
     ])
     assert.equal(typeof specs[0].label, 'function')
-    assert.equal(specs[0].label(), '同步')
+    // 2026-11-21 主人: 侧边栏那一行显示名改成「luwi终端」; 原「终端」(手机沙盒) 那两处注册整条下线
+    assert.equal(specs[0].label(), 'luwi终端')
     assert.deepEqual(state.injects, ['sidebar.right.pane.tab'])
     assert.equal(services.tabs.registrations.length, 1)
     const tab = services.tabs.registrations[0]
@@ -163,7 +164,7 @@ test('座位齐 (both): 左栏图标 + main 整页 + 右侧栏 tab 两段式', a
     assert.equal(tab.guide.length, 1)
     assert.equal(tab.guide[0].id, 'sync')
 
-    // 卸载: 三处注册全被摘掉
+    // 卸载: 三处注册全被摘掉 (左栏两处 + 右侧栏 tab)
     for (const effect of state.effects) { if (typeof effect.off === 'function') effect.off() }
     for (const off of state.injectedCleanups) off()
     assert.equal(state.removed.length, 3)
@@ -419,7 +420,7 @@ function buttonsOf(element, out = []) {
   if (Array.isArray(element)) { for (const child of element) buttonsOf(child, out); return out }
   if (typeof element === 'object') {
     if (typeof element.type === 'function') return buttonsOf(element.type(element.props), out)
-    if (element.type === 'button') out.push(element.props ?? {})
+    if (element.type === 'button') out.push({ ...(element.props ?? {}), children: element.children })
     if (Array.isArray(element.children)) for (const child of element.children) buttonsOf(child, out)
   }
   return out
@@ -439,14 +440,20 @@ function expand(element) {
   return { ...element, children }
 }
 
-test('面板渲染: 未登录时生成配对码是灰的, 登录后显示账号与到期', async () => {
+/**
+ * 面板渲染: 账号那一段下线之后, 配对卡上只剩配对本身。
+ *
+ * 2026-11-21 主人: 登录 Luwi 账号 / 刷新权益 / 退出登录 整条删掉 (它只给 P2P 到期闸供读数, 而 P2P
+ * 缺省关、手机侧从不启用)。同时钉住"生成配对码与账号无关"这条老口径: 按钮不许带门槛 title。
+ */
+test('面板渲染: 账号那一段整条下线, 生成配对码照旧可点', async () => {
   const { definition, restore } = await loadBundle()
   const snapshot = {
     ok: true,
     handshake: 'luwi-dsh-sync/panel',
-    v: 4,
+    v: 5,
     plugin: 'luwi-dsh-sync',
-    version: '0.3.3',
+    version: '0.4.0',
     serverTime: 1000,
     mount: { mounted: true, runner: 'subprocess' },
     config: { deviceName: 'PC', remoteState: 'set', panelOps: true, panelSeats: 'both', branch: 'main' },
@@ -464,16 +471,9 @@ test('面板渲染: 未登录时生成配对码是灰的, 登录后显示账号�
       },
     ],
   }
-  const services = sidebarServices()
   const restoreFetch = stubFetch({ handshake: 'luwi-dsh-sync/panel', config: { panelSeats: 'both', panelOps: true } })
-
-  /**
-   * 用一份 license 渲染一次单页。
-   * @param {object|null} license - 快照里的 license 块 (null = 从未登录)。
-   * @returns {Promise<{text: string, buttons: object[]}>} 文本与按钮。
-   */
-  async function render(license) {
-    const React = fakeReact([0, license === null ? snapshot : { ...snapshot, license }, null])
+  try {
+    const React = fakeReact([0, snapshot, null])
     const { ctx, state } = makeCtx(sidebarServices())
     try {
       const mod = definition.factory(() => React)
@@ -481,31 +481,22 @@ test('面板渲染: 未登录时生成配对码是灰的, 登录后显示账号�
       await flush()
       const component = state.registrations.find(r => r.spec.name === 'main').component
       const tree = expand(component({}))
-      return { text: textsOf(tree).join(' | '), buttons: buttonsOf(tree) }
+      const text = textsOf(tree).join(' | ')
+      // 账号那一段一个字都不许再出现
+      assert.doesNotMatch(text, /账号/)
+      assert.doesNotMatch(text, /登录 Luwi 账号/)
+      assert.doesNotMatch(text, /退出登录/)
+      assert.doesNotMatch(text, /刷新权益/)
+      // 配对卡本身还在, 而且生成码那颗钮没有任何门槛 title (与账号无关)
+      assert.match(text, /配对手机/)
+      const labelOf = (candidate) => Array.isArray(candidate.children) ? candidate.children[0] : candidate.children
+      const button = buttonsOf(tree).find(candidate => labelOf(candidate) === '生成配对码' || labelOf(candidate) === '生成中')
+      assert.ok(button, '生成配对码那颗钮应该在')
+      assert.equal(button.title, undefined)
     } finally {
       for (const effect of state.effects) { if (typeof effect.off === 'function') effect.off() }
       for (const off of state.injectedCleanups) off()
     }
-  }
-
-  try {
-    const anonymous = await render(null)
-    assert.match(anonymous.text, /未登录/)
-    assert.match(anonymous.text, /登录 Luwi 账号/)
-    const blocked = anonymous.buttons.find(button => button.title === '生成配对码前要先登录')
-    assert.ok(blocked, '未登录时那颗按钮要写明原因')
-    assert.equal(blocked.disabled, true, '未登录时不能生成配对码')
-
-    const signedIn = await render({ state: 'active', login: 'octo', expiresAt: Date.now() + 86_400_000, hasToken: true })
-    assert.match(signedIn.text, /@octo/)
-    assert.match(signedIn.text, /退出登录/)
-    assert.doesNotMatch(signedIn.text, /登录 Luwi 账号/)
-    assert.equal(signedIn.buttons.some(button => button.title === '生成配对码前要先登录'), false)
-
-    // 过期的人仍然能生成配对码 (要去续费), 但面板要说清
-    const expired = await render({ state: 'expired', login: 'octo', expiresAt: 1, graceUntil: 2, hasToken: true })
-    assert.match(expired.text, /已到期, git 同步照旧可用/)
-    assert.equal(expired.buttons.some(button => button.title === '生成配对码前要先登录'), false)
   } finally {
     restoreFetch()
     restore()
