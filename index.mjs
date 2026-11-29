@@ -57,7 +57,7 @@ import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from 'node:fs'
 import { readFile, readdir, rm, stat } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
@@ -102,7 +102,7 @@ import { EncryptedBackend, encryptTree, decryptTree, mergeTrees } from './lib/en
 import { selectEncryptionMode } from './lib/backend.mjs'
 import { detectAge, ageEncrypt, ageDecrypt } from './lib/age.mjs'
 import { collectStatus } from './lib/status.mjs'
-import { renderDiff, renderPeers, renderPull, renderPush, renderStatus, errorValue } from './lib/render.mjs'
+import { renderDiff, renderP2pState, renderPeers, renderPull, renderPush, renderStatus, errorValue } from './lib/render.mjs'
 import { confirmSync, hasOpenTurn, makeEventGate, maybeAppendSessionEvent, openTurnFromProjection } from './lib/gate.mjs'
 import { sessionSyncDomainSpec } from './lib/domain.mjs'
 import { luwiBridgeFromEnv, luwiWorktreeProblem, makeLuwiBridgeRunner, readLuwiSyncConfig } from './lib/luwi-bridge-runner.mjs'
@@ -122,11 +122,15 @@ import { materializeSyncShadows, readWorkspaceCards, writeWorkspaceCard } from '
 import { resolveLiveSpec, resolvePeerSpec, resolveRole, annotateWorkspaceNames, shadowDirName } from './lib/luwi-peer.mjs'
 import { condense, liveSnapshot, LIVE_SNAPSHOT_VERSION, LIVE_SNAPSHOT_VERSION_LEGACY } from './lib/luwi-live.mjs'
 import { appendTranscriptEntries, transcriptDir } from './lib/luwi-transcript.mjs'
-import { createPeerRuntime } from './lib/luwi-peer-runtime.mjs'
+import { createPeerRuntime, MAX_BLOB_BYTES } from './lib/luwi-peer-runtime.mjs'
+// 2026-11-22 (2.8.1 #50): 附件段的解析 / 名字去重, 与手机侧 `BallAttach` 同一串
+import { dedupeFileName, rewriteAttachPaths, safeFileName, stripAttach, withAttach } from './lib/luwi-attach.mjs'
 import { makeGithubApi, looksLikeNetworkFailure } from './lib/github-api.mjs'
 import { appendProxyEvents, proxyEventsFrom, proxyNoticeEvents, proxyTitleOf, proxyUserMessage } from './lib/luwi-proxy.mjs'
 // Luwi 加 (G1 收口): 只读自检的纯函数 —— peer 落点 / ② 层 extraneous / 汇总文本
 import { formatDoctor, runDoctor } from './lib/luwi-doctor.mjs'
+// Luwi 加 (2026-11-22 终端问答): 问题条目 / 回答解析 / ask 段规格 (纯算术, 单测直接吃)
+import { TERMINAL_BRIEF, TERMINAL_BRIEF_LOCAL, autoAnswers, createAskRelay, renderAskState, resolveAskSpec } from './lib/luwi-ask.mjs'
 // 2026-11-22: adb reverse 那条管子的读数与修补 (手机回环口 -> 电脑这一趟的端口)
 import { parseReverseList, repairReverse } from './lib/lw-reverse.mjs'
 // Luwi 加 (P2P T2): sidecar 监管与它的配置段 —— 只定位/起停/读状态, 不实现同步协议
@@ -576,6 +580,14 @@ export function losslessStatus(value) {
   }
   return out
 }
+
+/**
+ * `/sync p2p` 的动作词归一化 —— 词表在 `lib/command-words.mjs` (那边零依赖, 单测能直接跑),
+ * 这里 import 之后转出去, 命令那一侧与判据都按同一个名字找它
+ */
+import { normalizeAskAction, normalizeP2pAction } from './lib/command-words.mjs'
+
+export { normalizeP2pAction }
 
 /**
  * sync_status 工具定义（read-only：不确认、不触网）。
@@ -1109,6 +1121,9 @@ function applyInner(ctx, config = {}) {
   // Luwi 加 (P2P T2): p2p 段与 peer/live 同一个形制 (主要住 JSON 层)
   if (config.p2p !== undefined) merged.p2p = config.p2p
   else if (fileLayer.p2p !== undefined) merged.p2p = fileLayer.p2p
+  // Luwi 加 (2026-11-22 终端问答): ask 段 (模式 / 等多久 / 终端提示) 同一个形制, 只住 JSON 层
+  if (config.ask !== undefined) merged.ask = config.ask
+  else if (fileLayer.ask !== undefined) merged.ask = fileLayer.ask
   // Luwi 加 (2026-11-21 终端): 角色是**顶层字符串键** (`phone` / `pc`), 与 peer/live 同一个形制 ——
   // 它不在 CONFIG_KEYS 里, 所以必须在这里显式并进来, 否则下面那条 `merged.role` 永远读到 undefined
   // (那样显式的 role 成了死代码, 只能靠 pairing + peer.url 回退, 两端都会误判)
@@ -1324,10 +1339,22 @@ function applyInner(ctx, config = {}) {
     peerSpec = null
     liveSpec = { ...liveSpec, enabled: false }
   }
+  // Luwi 加 (2026-11-22 终端问答): `ask` 段的规格。段坏了只关这一件 (与 peer/live 同一条降级口径),
+  // 两根镜像与终端照跑
+  let askSpec = resolveAskSpec(undefined)
+  if (merged.ask !== undefined) {
+    try {
+      askSpec = resolveAskSpec(merged.ask)
+    } catch (error) {
+      warn(`luwi-dsh-sync: ask config rejected, the phone relay stays at its defaults: ${messageOf(error)}`)
+    }
+  }
   // 对端那一段的启动读数 (与前面两个字段同一纪律: 地址里可能有凭据, 只报形态)
   const peerLine = peerSpec === null
     ? 'peer=off'
     : `peer=on role=${peerSpec.controller ? 'controller' : 'peer'} mode=${peerSpec.mode} listen=${peerSpec.listen ? 'on' : 'off'} accept=${peerSpec.acceptSend ? 'on' : 'off'} proxy=${peerSpec.proxy ? 'on' : 'off'} url=${peerSpec.url === '' ? 'card' : 'set'} live=${liveSpec.enabled ? 'on' : 'off'}`
+  // 2026-11-22: 问答中继只在电脑那一侧、且通道开着时才有意义 —— 这一行让人一眼看出它到底装没装上
+  const askLine = `ask=${askSpec.mode} wait=${Math.round(askSpec.waitMs / 1000)}s${askSpec.brief ? ' brief=on' : ''}`
   ctx.effect(() => {
     globalThis[MOUNT_KEY] = `${PLUGIN_NAME}@${PLUGIN_VERSION}`
     return () => {
@@ -1342,6 +1369,7 @@ function applyInner(ctx, config = {}) {
       + ` ws=${workspaceSources.length}`
       + ` baseline=${pairing === null ? 'legacy' : 'set'}`
       + ` ${peerLine}`
+      + ` ${askLine}`
       + ` plugin=${PLUGIN_NAME} v=${PLUGIN_VERSION}`,
   )
   // 工作区那根是第二棵工作树、第二个远端, 但它跟会话那根**共用同一条 runner** —— 桥那边的
@@ -1970,6 +1998,26 @@ function applyInner(ctx, config = {}) {
   /** 会话摘要的短缓存 (面板与 /peer/info 都会问, 一次拉取就够) */
   let summariesCache = { at: 0, value: [] }
 
+  // --- Luwi 加 (2026-11-22 终端问答): 手机那一头看不见 dsh 的问答卡片, 于是问一句就双方都卡着。
+  // 账本身在 `lib/luwi-ask.mjs` 的 `createAskRelay` (纯内存, 好单测); 这里只留三样本机记账:
+  //   · `askCalls`    —— 最近一次 `ask_user_question` 的 tool/call (callId 对答案, seq 让条目有序)
+  //   · `peerDriven`  —— 哪些会话是**手机在用的** (只对那些接管问答; 电脑本地那些一个字都不动)
+  //   · `askBriefed`  —— 上一次给这一场附终端提示的时间 (节流)
+  /** sessionId -> {callId, seq, at, questions} */
+  const askCalls = new Map()
+  /** sessionId -> 第一次发现它是手机驱动的时间 */
+  const peerDriven = new Map()
+  /** 上一次给这一场附终端提示的时间 (节流) */
+  const askBriefed = new Map()
+  /** 问答中继真正装上的那一档 (off / 不是电脑那一侧 / 通道没开 = 不装) */
+  const askRelayOn = askSpec.mode !== 'off' && controller === false && peerSpec !== null
+  /** 那一摊状态: 板上那几件 / 计数 / 快照里那两行 / 手机回的答案 */
+  const askRelay = createAskRelay(askSpec, { log: line => logger.info(line) })
+  /** 终端提示的节流 (同一场多久才再附一次) */
+  const ASK_BRIEF_AGAIN_MS = 30 * 60 * 1000
+  /** 那个会卡住的工具名 (上游 `@deepseek-ai/dsh-tool-ask-user` 的 legacy 与 timed 两个 schema 同名) */
+  const ASK_USER_QUESTION_TOOL = 'ask_user_question'
+
   /**
    * 本机工作区列表 (workspaceRegistry 是可选服务; 缺了就是空)。
    *
@@ -2145,14 +2193,18 @@ function applyInner(ctx, config = {}) {
           .map((item) => {
             const cwd = String(item.cwd ?? '')
             const workspace = workspaces.find(entry => entry.path !== '' && entry.path === cwd)
+            const id = String(item.sessionId ?? '')
+            // 2026-11-22 (终端问答): 问一句不改会话日志, 而对端的投影刷新判据就是这里的
+            // updatedAt (账上叫 revision) —— 不抬这一格, 手机上永远不会重新取快照
+            const askedAt = askRelayOn ? askRelay.askedAt(id) : 0
             return {
-              id: String(item.sessionId ?? ''),
+              id,
               title: String(item.title ?? item.projections?.values?.title ?? ''),
               cwd,
               workspace: workspace === undefined ? '' : workspace.title,
               running: item.running === true,
               blank: item.blank === true,
-              updatedAt: Number.isFinite(item.updatedAt) ? Number(item.updatedAt) : 0,
+              updatedAt: Math.max(Number.isFinite(item.updatedAt) ? Number(item.updatedAt) : 0, askedAt),
             }
           })
       } catch (error) {
@@ -2256,7 +2308,15 @@ function applyInner(ctx, config = {}) {
     if (events === null) return null
     // running 要进来: 主路载体 (readSurface) 里没有 turn/end, "最后那一轮落没落定"只有它说了算 ——
     // 少了这一句, 每一轮的回答都判成"还在流", 投影里就永远只有主人那几句话
-    const condensed = condense(events, { maxEntries: liveSpec.maxEntries, maxChars: liveSpec.maxChars, running })
+    //
+    // 2026-11-22 (终端问答): 手机上那张"电脑在问你"的一行是**合成条目** —— 它不在会话日志里
+    // (模型侧不该看见它), 只在快照里, 所以走 `extra` 并进窗口
+    const condensed = condense(events, {
+      maxEntries: liveSpec.maxEntries,
+      maxChars: liveSpec.maxChars,
+      running,
+      extra: askExtraEntries(sessionId),
+    })
     return {
       snapshot: liveSnapshot({
         deviceId: engine.deviceId === 'pending' ? '' : engine.deviceId,
@@ -2321,6 +2381,8 @@ function applyInner(ctx, config = {}) {
     if (controller === undefined || typeof controller.resolveAgent !== 'function') {
       throw new Error('this profile has no session controller, so a cross-device line has nowhere to go')
     }
+    // 2026-11-22 (终端问答): 这一句是从手机来的 —— 这一场从此算"手机在用", 它再问一句就走中继
+    markPeerDriven(sessionId)
     const run = async () => {
       const resolvedAgent = await controller.resolveAgent(sessionId)
       if (resolvedAgent !== undefined && 'error' in resolvedAgent) throw resolvedAgent.error
@@ -2500,6 +2562,509 @@ function applyInner(ctx, config = {}) {
   /** 当前时刻 (测试与"相连那一条线"共用同一个入口) */
   const nowMs = () => Date.now()
 
+  // --- 2026-11-22 (2.8.1 #50): 图片与文件跨设备
+  //
+  // 三条路, 各自只管一件事:
+  //   · 对端把它那几份**先传上来** → [acceptPeerBlob] 落本机暂存区 (`<DSH_HOME>/lw/peer-inbox/<本机 id>`);
+  //     收那一句话时 [adoptStagedBlobs] 才把它们搬进**那一场工作区**的 `lw-in/` —— 那时才知道这一句
+  //     要落到哪一场, 也才搬得对 (手机永远不知道电脑的目录结构)
+  //   · 手机要取电脑这一侧的图 → [readAttachmentBytes] (按附件块 id, 走宿主附件仓) 或
+  //     [readWorkspaceFile] (按工作区里的绝对路径)
+  //
+  // 闸: 只写暂存区、只读**那一场工作区**之下的路径; 单份 [MAX_BLOB_BYTES]; 文件名只取最后一段
+  const peerInboxDirectory = () => {
+    const id = String(peerIdentity.deviceId ?? '').replace(/[^0-9A-Za-z._-]/gu, '').slice(0, 64) || 'own'
+    return join(configHome, 'lw', 'peer-inbox', id)
+  }
+
+  /** 一个目录里现成的名字 (目录不在 = 空; 绝不抛) */
+  async function namesIn(directory) {
+    try {
+      return await readdir(directory)
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * 收下对端先传上来的一份附件 (落在暂存区)。
+   * @param {string} rawName - 对端给的原始名字 (只取最后一段)。
+   * @param {Uint8Array} bytes - 字节。
+   * @returns {Promise<{path: string, name: string}>} 暂存路径与干净的名字。
+   */
+  async function acceptPeerBlob(rawName, bytes) {
+    const name = safeFileName(rawName)
+    if (name === '') throw new Error('the attachment needs a plain file name')
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0) throw new Error('the attachment is empty')
+    if (bytes.length > MAX_BLOB_BYTES) throw new Error(`the attachment is larger than ${MAX_BLOB_BYTES / (1024 * 1024)} MB`)
+    const dir = peerInboxDirectory()
+    mkdirSync(dir, { recursive: true })
+    // 名字前面挂一个时间戳: 暂存区是多份文件的落脚点, 同名不许互相盖掉
+    const stem = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    const finalName = dedupeFileName(`${stem}-${name}`, await namesIn(dir))
+    const target = join(dir, finalName)
+    writeFileSync(target, bytes)
+    const info = await stat(target).catch(() => null)
+    if (info === null || info.size !== bytes.length) throw new Error('the attachment did not land on disk')
+    return { path: target, name }
+  }
+
+  /**
+   * 那一场的工作目录 (`header.cwd`); 冷会话要先唤一次。
+   * @param {string} sessionId - 会话 id。
+   * @returns {Promise<string>} 目录 (取不到回空串)。
+   */
+  async function sessionCwdOf(sessionId) {
+    const live = ctx.sessions.get(sessionId)
+    if (live !== undefined) return String(live.header?.cwd ?? '')
+    const controller = ctx.get('sessionController')
+    if (controller !== undefined && typeof controller.resolveAgent === 'function') {
+      try {
+        const resolved = await controller.resolveAgent(sessionId)
+        if (resolved !== undefined && !('error' in resolved)) {
+          return String(resolved.agent?.session?.header?.cwd ?? '')
+        }
+      } catch { /* 唤不醒就退回下面那个兜底 */ }
+    }
+    return ''
+  }
+
+  /**
+   * 把暂存区那几份搬进这一场工作区的 `lw-in/` (收下对端那一句话时跑)。
+   *
+   * 只认**本机暂存区里**的路径 (对端能写的地方就那一处): 别处的一律不搬, 那个位置留空, 调用方
+   * 会把那一行原样留着 (不假装搬过)
+   * @param {string} sessionId - 那一场。
+   * @param {string[]} staged - 暂存路径 (对端回执里的 absolute path)。
+   * @returns {Promise<{paths: string[]}>} 与入参一一对应的落地路径 (搬不成的为空串)。
+   */
+  async function adoptStagedBlobs(sessionId, staged) {
+    const cwd = await sessionCwdOf(sessionId)
+    const root = cwd === '' ? '' : resolve(cwd)
+    const inbox = resolve(peerInboxDirectory())
+    const inside = (path) => path.startsWith(`${inbox}${sep}`) || path === inbox
+    const paths = []
+    for (const raw of Array.isArray(staged) ? staged : []) {
+      const source = resolve(String(raw ?? ''))
+      if (root === '' || !inside(source)) {
+        paths.push('')
+        continue
+      }
+      const info = await stat(source).catch(() => null)
+      if (info === null || !info.isFile() || info.size > MAX_BLOB_BYTES) {
+        paths.push('')
+        continue
+      }
+      const dir = join(root, 'lw-in')
+      mkdirSync(dir, { recursive: true })
+      const name = safeFileName(basename(source))
+      const finalName = dedupeFileName(name === '' ? 'file' : name, await namesIn(dir))
+      const target = join(dir, finalName)
+      try {
+        // 先试改名 (同一卷); 跨卷 (暂存区在 DSH_HOME, 工作区可能在 /sdcard) 时改成写一份再删
+        renameSync(source, target)
+      } catch {
+        writeFileSync(target, await readFile(source))
+        await rm(source, { force: true })
+      }
+      const written = await stat(target).catch(() => null)
+      paths.push(written === null ? '' : target)
+    }
+    return { paths }
+  }
+
+  /**
+   * 读这一场里某一张图的字节 (对端来取的时候用)。
+   * @param {string} sessionId - 那一场。
+   * @param {string} attachmentId - 附件 id。
+   * @returns {Promise<{bytes: Uint8Array, name: string}>} 字节与名字。
+   */
+  async function readAttachmentBytes(sessionId, attachmentId) {
+    const store = ctx.get('attachments')
+    if (store === undefined || typeof store.readImage !== 'function') throw new Error('this host has no attachment store')
+    const live = ctx.sessions.get(sessionId)
+    if (live === undefined) throw new Error('that session is not loaded here')
+    const ref = findImageRef(live, attachmentId)
+    if (ref === null) throw new Error('that attachment is not in this session')
+    const stored = await store.readImage(ref)
+    const bytes = stored?.data
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0) throw new Error('that image could not be read')
+    return { bytes, name: safeFileName(String(ref.name ?? '')) || 'image.png' }
+  }
+
+  /**
+   * 读这一场工作区里的一个文件 (对端来取的时候用): 只认 `cwd` 之下的路径。
+   * @param {string} sessionId - 那一场。
+   * @param {string} raw - 路径 (对端从快照里抄来的绝对路径)。
+   * @returns {Promise<{bytes: Uint8Array, name: string}>} 字节与名字。
+   */
+  async function readWorkspaceFile(sessionId, raw) {
+    const cwd = await sessionCwdOf(sessionId)
+    if (cwd === '') throw new Error('that session has no workspace directory')
+    const root = resolve(cwd)
+    const target = resolve(String(raw ?? ''))
+    if (!(target === root || target.startsWith(`${root}${sep}`))) throw new Error('that path is outside this workspace')
+    const info = await stat(target).catch(() => null)
+    if (info === null || !info.isFile()) throw new Error('no such file in this workspace')
+    if (info.size > MAX_BLOB_BYTES) throw new Error('that file is larger than the peer can take')
+    return { bytes: await readFile(target), name: basename(target) }
+  }
+
+  /**
+   * 正文里那一段附件名单: 把本机工作区 `lw-in/` 下的那几份**先传给对端** (2026-11-22)。
+   *
+   * 只传"归这条路管"的那几行 (`<HOME>/lw-in/` 之下): 名单里别的路径 (例如主人自己写的别处文件)
+   * 原样留着不动。**有一份没传过去就整条按原样发** —— 半换半不换的话, 对端那边两截路径哪种都读不到;
+   * 同时回一句人话说明为什么, 由调用方落进那一场 (人看得见, 模型不看)
+   * @param {string} text - 要发给对端的正文。
+   * @returns {Promise<{text: string, staged: string[], notice: string}>} 改写后的正文、暂存清单与要说的那句。
+   */
+  async function carryAttachments(text) {
+    const { paths } = stripAttach(text)
+    if (paths.length === 0) return { text, staged: [], notice: '' }
+    const home = typeof process.env.HOME === 'string' && process.env.HOME !== '' ? process.env.HOME : ''
+    if (home === '') return { text, staged: [], notice: '本机的 lw-in 目录定位不到, 图片与文件没有传过去' }
+    const root = resolve(join(home, 'lw-in'))
+    const mapping = new Map()
+    const staged = []
+    /** 传不动的那几份 */
+    const failed = []
+    let legacy = false
+    for (const path of paths) {
+      const source = resolve(path)
+      if (!(source === root || source.startsWith(`${root}${sep}`))) continue
+      const info = await stat(source).catch(() => null)
+      if (info === null || !info.isFile() || info.size > MAX_BLOB_BYTES) {
+        failed.push(basename(source))
+        continue
+      }
+      let bytes
+      try {
+        bytes = await readFile(source)
+      } catch {
+        failed.push(basename(source))
+        continue
+      }
+      const answer = await peerRuntime.uploadBlob(basename(source), bytes)
+      if (answer.ok === true && typeof answer.path === 'string' && answer.path !== '') {
+        mapping.set(path, answer.path)
+        staged.push(answer.path)
+        continue
+      }
+      if (answer.legacy === true) legacy = true
+      failed.push(basename(source))
+    }
+    if (failed.length > 0) {
+      const who = failed.slice(0, 2).join(', ') + (failed.length > 2 ? ' 等' : '')
+      const why = legacy ? '这台电脑的 luwi终端 太旧, 图片与文件传不过去' : `图片或文件没传过去 (${who})`
+      return { text, staged: [], notice: `${why} —— 这一句只有文字到了` }
+    }
+    if (staged.length === 0) return { text, staged: [], notice: '' }
+    return { text: rewriteAttachPaths(text, mapping), staged, notice: '' }
+  }
+
+  /** 取回来的媒体记在哪 (与 `peer-ledger.json` 同一层: 只记 `<名字> → 本地路径`, 坏了不拖死折入) */
+  function peerMediaFile() {
+    return configHome === '' ? '' : join(configHome, 'lw', 'peer-media.json')
+  }
+
+  /** 读那份账 (读不懂 = 空账; 绝不抛) */
+  async function readMediaLedger() {
+    const file = peerMediaFile()
+    const blank = { v: 1, at: 0, items: {}, dirty: false }
+    if (file === '') return blank
+    let text
+    try {
+      text = await readFile(file, 'utf8')
+    } catch {
+      return blank
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      return blank
+    }
+    const items = parsed !== null && typeof parsed === 'object' && parsed.items !== null && typeof parsed.items === 'object' ? parsed.items : {}
+    const kept = {}
+    for (const [key, value] of Object.entries(items)) {
+      if (value === null || typeof value !== 'object') continue
+      if (typeof value.path !== 'string' || value.path === '') continue
+      kept[key] = { path: value.path, bytes: Number.isFinite(value.bytes) ? Number(value.bytes) : 0, at: Number.isFinite(value.at) ? Number(value.at) : 0 }
+    }
+    return { v: 1, at: Number.isFinite(parsed?.at) ? Number(parsed.at) : 0, items: kept, dirty: false }
+  }
+
+  /** 写那份账 (原子改名; 写不动只 warn, 不能让"取媒体"拖死折入) */
+  async function writeMediaLedger(ledger) {
+    const file = peerMediaFile()
+    if (file === '') return
+    const body = { v: 1, at: nowMs(), items: ledger.items }
+    const tmp = `${file}.tmp`
+    try {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(tmp, JSON.stringify(body), 'utf8')
+      renameSync(tmp, file)
+      ledger.at = body.at
+      ledger.dirty = false
+    } catch (error) {
+      warn(`peer: writing the media ledger failed: ${messageOf(error)}`)
+    }
+  }
+
+  /**
+   * 手机这一侧: 把对端那几条带的图与文件取回来, 落在本机工作区的 `lw-in/`, 再把正文那一段名单
+   * 换成**本机的路径** (2026-11-22, 2.8.1 #50)。
+   *
+   * 为什么非换不可: 门户画图与文件名走的是 `/lw-out/in/<名字>` (`host-plugin` 那一侧服务
+   * `<HOME>/lw-in`), 而投影里的路径本来是电脑的 —— 不换成本机那一份, 屏上永远是「图没取到」
+   * @param {object[]} entries - 对端快照的条目 (会被**就地改写**)。
+   * @param {string} peerSessionId - 对端那一场。
+   * @returns {Promise<{entries: object[], changed: number, notes: string[]}>} 改写后的条目与要说的那几句。
+   */
+  async function materializeEntryMedia(entries, peerSessionId) {
+    const list = Array.isArray(entries) ? entries : []
+    const notes = []
+    let changed = 0
+    const withMedia = list.filter(entry => Array.isArray(entry?.media) && entry.media.length > 0)
+    if (withMedia.length === 0) return { entries: list, changed, notes }
+    const home = typeof process.env.HOME === 'string' && process.env.HOME !== '' ? process.env.HOME : ''
+    if (home === '') {
+      return { entries: list, changed, notes: ['本机的 lw-in 目录定位不到, 电脑那边的图片与文件没有取回来'] }
+    }
+    const root = resolve(join(home, 'lw-in'))
+    const device = String(shadowDevice.id ?? '').replace(/[^0-9A-Za-z._-]/gu, '').slice(0, 8) || 'peer'
+    const ledger = await readMediaLedger()
+    let missing = 0
+    for (let index = 0; index < list.length; index += 1) {
+      const entry = list[index]
+      if (!Array.isArray(entry?.media) || entry.media.length === 0) continue
+      const { main, paths } = stripAttach(typeof entry.text === 'string' ? entry.text : '')
+      // 正文名单里已经写过的路径 (kind:'path') 不重复追加; 剩下那些 (别的目录里的) 原样留着
+      const covered = new Set(entry.media.filter(item => item.kind === 'path').map(item => String(item.path)))
+      const keptPaths = paths.filter(path => !covered.has(path))
+      const local = []
+      let failed = 0
+      for (const item of entry.media) {
+        const ref = item.kind === 'attachment'
+          ? { attachmentId: String(item.attachmentId ?? '') }
+          : { path: String(item.path ?? '') }
+        const cacheKey = `${device}|${peerSessionId}|${Number(entry.seq) || index}|${item.kind === 'attachment' ? ref.attachmentId : ref.path}`
+        const cached = ledger.items[cacheKey]
+        if (cached !== undefined && existsSync(cached.path)) {
+          local.push(cached.path)
+          continue
+        }
+        const answer = await peerRuntime.fetchBlob(peerSessionId, ref)
+        if (answer.ok !== true || !(answer.bytes instanceof Uint8Array) || answer.bytes.length === 0) {
+          failed += 1
+          missing += 1
+          continue
+        }
+        const name = safeFileName(String(item.name ?? '')) || safeFileName(String(answer.name ?? '')) || 'file'
+        try {
+          mkdirSync(root, { recursive: true })
+          const finalName = dedupeFileName(`peer-${device}-${name}`, await namesIn(root))
+          const target = join(root, finalName)
+          writeFileSync(target, answer.bytes)
+          const info = await stat(target).catch(() => null)
+          if (info === null || info.size !== answer.bytes.length) {
+            failed += 1
+            missing += 1
+            continue
+          }
+          ledger.items[cacheKey] = { path: target, bytes: answer.bytes.length, at: nowMs() }
+          ledger.dirty = true
+          local.push(target)
+        } catch (error) {
+          warn(`peer: storing a peer attachment failed: ${messageOf(error)}`)
+          failed += 1
+          missing += 1
+        }
+      }
+      if (local.length === 0) {
+        // 一条都没取回来: 正文原样留着 (那几行照实留在那里, 不假装取到了)
+        entry.media = failed > 0 ? [] : entry.media
+        continue
+      }
+      entry.text = withAttach(main, [...keptPaths, ...local])
+      entry.media = []
+      changed += 1
+    }
+    if (ledger.dirty) await writeMediaLedger(ledger)
+    if (missing > 0) notes.push(`电脑那边的图片与文件有 ${missing} 份没取回来`)
+    return { entries: list, changed, notes }
+  }
+
+  /**
+   * 会话日志里那一张图的引用 (宿主 `readImage` 要完整引用, 只给 id 不够)。
+   * @param {object} session - 宿主 Session。
+   * @param {string} attachmentId - 附件 id。
+   * @returns {object|null} 引用; 找不到 null。
+   */
+  function findImageRef(session, attachmentId) {
+    const events = typeof session.deriveEvents === 'function' ? session.deriveEvents() : []
+    const wanted = String(attachmentId)
+    for (const event of Array.isArray(events) ? events : []) {
+      const content = event?.data?.message?.content ?? event?.data?.content
+      if (!Array.isArray(content)) continue
+      for (const block of content) {
+        const attachment = block?.attachment
+        if (attachment !== null && typeof attachment === 'object' && String(attachment.attachmentId ?? '') === wanted) {
+          return attachment
+        }
+      }
+    }
+    return null
+  }
+
+  /**
+   * 这一场是不是**手机在用**的 (只有这几场会被问答中继接管, 电脑本地那一场一个字都不动)。
+   * @param {unknown} sessionId - 会话 id。
+   * @returns {boolean} 是就 true。
+   */
+  function isPeerDriven(sessionId) {
+    return peerDriven.has(String(sessionId ?? ''))
+  }
+
+  /**
+   * 记一笔"这一场是手机驱动的": 手机发来的那一句 (`source.via === 'peer'`) 与 `deliverToAgent`
+   * 都会调它, 于是"从终端进历史挑一场旧电脑会话继续用"也认得出来。
+   * @param {unknown} sessionId - 会话 id。
+   */
+  function markPeerDriven(sessionId) {
+    const id = String(sessionId ?? '')
+    if (id === '') return
+    if (peerDriven.has(id)) return
+    peerDriven.set(id, Date.now())
+  }
+
+  /**
+   * 记下最近一笔 `ask_user_question` 的 tool/call —— `callId` 用来对上手机的回答,
+   * `seq` 决定快照里那一行排在哪 (真实 seq 才幂等; 自造的号会被后一条真条目跳过)。
+   * @param {string} sessionId - 会话 id。
+   * @param {unknown} callId - 工具调用 id。
+   * @param {unknown} seq - 事件 seq。
+   * @param {unknown} at - 事件时间。
+   * @param {Array<object>} questions - 参数里解析出来的问题。
+   */
+  function noteAskCall(sessionId, callId, seq, at, questions) {
+    const id = String(sessionId ?? '')
+    if (id === '') return
+    askCalls.set(id, {
+      callId: String(callId ?? ''),
+      seq: Number.isFinite(seq) ? Math.max(0, Number(seq)) : 0,
+      at: Number.isFinite(at) ? Number(at) : Date.now(),
+      questions: Array.isArray(questions) ? questions : [],
+    })
+  }
+
+  /**
+   * 把登记的 tool/call 配给这次请求 (同一批问题、60 秒以内)。
+   * @param {string} sessionId - 会话 id。
+   * @param {Array<object>} questions - 这次请求里的问题。
+   * @returns {{callId: string, seq: number}|null} 配上的那一笔。
+   */
+  function takeAskCall(sessionId, questions) {
+    const id = String(sessionId ?? '')
+    const found = askCalls.get(id)
+    if (found === undefined) return null
+    askCalls.delete(id)
+    if (Date.now() - found.at > 60_000) return null
+    const same = found.questions.length === questions.length
+      && found.questions.every((question, index) => String(question?.id ?? '') === String(questions[index]?.id ?? ''))
+    return same ? found : null
+  }
+
+  /**
+   * 快照里那两行 (问题 + 回执) —— 交给 `condense` 的 `extra`, 不进对话账。
+   * @param {string} sessionId - 会话 id。
+   * @returns {Array<object>} 合成条目。
+   */
+  function askExtraEntries(sessionId) {
+    if (!askRelayOn) return []
+    return askRelay.extraEntries(sessionId)
+  }
+
+  /**
+   * 手机回的那一句话是不是在答这一场的问题 (由 `receive()` 在投递**之前**问一次)。
+   *
+   * 这一笔不能进 agent inbox: 那一轮正卡在工具里, steer 进去要等工具返回才被读 —— 而工具
+   * 等的就是这句答案, 于是双方互等到超时 (这正是手机端"有没有反应"的分水岭)。
+   * @param {string} sessionId - 目标会话。
+   * @param {string} text - 对端发来的正文。
+   * @returns {{answered: string}|{ok: false, note: string}|null} 命中就是回执, 没命中 null。
+   */
+  async function answerAskFromPeer(sessionId, text) {
+    if (!askRelayOn) return null
+    return askRelay.answer(sessionId, text)
+  }
+
+  /**
+   * 给"手机驱动的那一场"附一条终端上下文 (走 pre-step, 不是改主人那句话)。
+   *
+   * **不能改正文**: `pendingKeyOf` 只比人话, 正文动一个字, 手机就会把同一句画两遍。
+   * `source.kind` 也不是 `user`, 于是 `condense` 不会把它折成投影条目 —— 手机上不多一行。
+   * @param {object} payload - pre-step 载荷。
+   * @param {() => Promise<object>} next - 下一层。
+   * @param {string} text - 附哪一句 (中继开 / 关两份, 见 `TERMINAL_BRIEF` / `TERMINAL_BRIEF_LOCAL`)。
+   * @returns {Promise<object>} 决策。
+   */
+  async function briefTerminalStep(payload, next, text) {
+    const decision = await next()
+    if (decision === null || typeof decision !== 'object' || decision.kind !== 'enter') return decision
+    if (askSpec.brief !== true) return decision
+    if (payload?.signal?.aborted === true) return decision
+    const sessionId = String(payload?.agent?.session?.id ?? '')
+    if (sessionId === '' || !isPeerDriven(sessionId)) return decision
+    const last = askBriefed.get(sessionId) ?? 0
+    if (Date.now() - last < ASK_BRIEF_AGAIN_MS) return decision
+    askBriefed.set(sessionId, Date.now())
+    return {
+      ...decision,
+      messages: [
+        ...(Array.isArray(decision.messages) ? decision.messages : []),
+        createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: PLUGIN_NAME, form: 'snapshot', sections: [{ name: PLUGIN_NAME, text }] },
+        }),
+      ],
+    }
+  }
+
+  /**
+   * 接管一次问答请求 (只在"手机驱动的那一场 + 电脑这一侧 + 通道开着"时生效)。
+   * @param {object} request - `user-questions/request` 的载荷。
+   * @param {() => Promise<object>} next - 下一层 (电脑自己的问答卡片)。
+   * @returns {Promise<{answers: Array<object>}>} 答案批次。
+   */
+  async function handleUserQuestion(request, next) {
+    const session = request?.agent?.session
+    const sessionId = String(session?.id ?? '')
+    const questions = Array.isArray(request?.questions) ? request.questions : []
+    if (!askRelayOn || sessionId === '' || questions.length === 0) return next()
+    if (!isPeerDriven(sessionId)) return next()
+    const call = takeAskCall(sessionId, questions)
+    const ask = askRelay.publish(sessionId, questions, {
+      callId: call === null ? '' : call.callId,
+      seq: call === null ? Math.max(0, Number(session?.seq ?? 0)) : call.seq,
+    })
+    // 会话摘要 1 s 缓存: 不清掉的话, 头一拍报出去的还是老 updatedAt (手机就不会重新取快照)
+    summariesCache.at = 0
+    // notify: 只让手机看得见, 由电脑那边答 (答完把那两行摘掉)
+    if (askSpec.mode === 'notify') {
+      try {
+        return await next()
+      } finally {
+        askRelay.drop(sessionId)
+        summariesCache.at = 0
+      }
+    }
+    const settled = askRelay.wait(ask, request?.signal ?? undefined)
+    if (askSpec.mode === 'auto') askRelay.settle(ask, 'auto', autoAnswers(questions))
+    return await settled
+  }
+
   const peerRuntime = createPeerRuntime({
     spec: peerSpec,
     live: liveSpec,
@@ -2523,6 +3088,8 @@ function applyInner(ctx, config = {}) {
     writeTranscript,
     deliver: deliverToAgent,
     resolveTarget: resolvePeerTarget,
+    // 2026-11-22 (终端问答): 手机回的那一句先问这里 —— 命中的那件问题就地结算, 不进 agent inbox
+    answerAsk: answerAskFromPeer,
     makeUserMessage: async (text) => createUserMessage({
       content: [{ type: 'text', text }],
       // kind 必须留 user (它决定界面把这条画成"主人自己说的"), via 才是"从对端来的"那个标记
@@ -2530,6 +3097,11 @@ function applyInner(ctx, config = {}) {
     }),
     readState: readPluginState,
     writeState: patchPluginState,
+    // 2026-11-22 (2.8.1 #50): 图片与文件那一条 —— 先收进暂存区 / 收话时搬进工作区 / 对端来取字节
+    acceptBlob: acceptPeerBlob,
+    adoptStaged: adoptStagedBlobs,
+    readAttachmentBytes,
+    readWorkspaceFile,
     // 这里返回**真实结果**: 发消息那条路要拿它判断"这一句到底推上去没有" (queue 的 ok/pushError
     // 就是这里来的)。2026-10-22 一度改成 fire-and-forget, 结果 `send()` 收到 undefined,
     // 明明推成功了也写"推送失败" —— 要止住 pull 里的自锁, 改的是 consumeInbox 那一侧不 await
@@ -2730,6 +3302,63 @@ function applyInner(ctx, config = {}) {
     }, `${PLUGIN_NAME}.live-projections`)
   }
 
+  // --- Luwi 加 (2026-11-22 终端问答): 三条钩子, 只在"电脑这一侧 + 通道开着"时挂上
+  //
+  //   ① `session/event`  —— 记下"这一场是手机驱动的"与最近一笔 `ask_user_question` 的 tool/call
+  //      (callId 对答案, seq 决定快照里那一行排在哪)
+  //   ② `user-questions/request` (prepend) —— 手机驱动的那一场由这里接管: 问题进快照, 答案等手机
+  //      **必须 prepend**: dsh 自己的问答卡片也挂在这个 waterfall 上 (客户端 remote 监听),
+  //      谁先谁拿到请求。晚一步就只能眼看着 PC 的卡片弹出来而手机永远不知道
+  //   ③ `agent/pre-step` —— 给手机驱动的那一场附一终端提示 (不改主人那句话)。**与中继分开判**:
+  //      `ask.mode: off` 时手机照样看不见问答, 那句"自己定"的提示恰恰是最该在的时候
+  const askHooksOn = controller === false && peerSpec !== null && (askRelayOn || askSpec.brief === true)
+  if (askHooksOn) {
+    /** 提示正文按中继开没开分岔 (`off` / `notify` 时手机回不了, 别教它"回 1") */
+    const briefText = askRelayOn ? TERMINAL_BRIEF : TERMINAL_BRIEF_LOCAL
+    ctx.effect(() => {
+      const offSession = ctx.on('session/event', (session, event) => {
+        const sessionId = String(session?.id ?? '')
+        if (sessionId === '') return
+        if (event?.type === 'user/message') {
+          const source = event.data?.source
+          if (source !== null && typeof source === 'object' && source.via === 'peer') markPeerDriven(sessionId)
+          return
+        }
+        if (event?.type !== 'tool/call') return
+        const data = event.data ?? {}
+        if (data.name !== ASK_USER_QUESTION_TOOL) return
+        let questions = []
+        try {
+          const parsed = JSON.parse(String(data.arguments ?? '{}'))
+          if (Array.isArray(parsed?.questions)) questions = parsed.questions
+        } catch {
+          // 参数坏了解析不出问题清单: 照样记一笔 (答案那一侧还有请求体里的 questions)
+          questions = []
+        }
+        noteAskCall(sessionId, data.callId, event.seq, event.time, questions)
+      })
+      const offAsk = askRelayOn
+        ? ctx.on('user-questions/request', (request, next) => handleUserQuestion(request, next), { prepend: true })
+        : undefined
+      const offBrief = askSpec.brief === true
+        ? ctx.on('agent/pre-step', (payload, next) => briefTerminalStep(payload, next, briefText))
+        : undefined
+      return () => {
+        if (typeof offSession === 'function') offSession()
+        if (typeof offAsk === 'function') offAsk()
+        if (typeof offBrief === 'function') offBrief()
+        askRelay.dispose()
+        askCalls.clear()
+        peerDriven.clear()
+        askBriefed.clear()
+      }
+    }, `${PLUGIN_NAME}.ask-relay`)
+    if (askRelayOn && !liveSpec.enabled) {
+      warn('luwi-dsh-sync: ask relay is on but live.enabled is false — the phone will not see the question')
+    }
+    logger.info(`ask: relay ${askSpec.mode} (wait ${Math.round(askSpec.waitMs / 1000)}s, terminal brief ${askSpec.brief ? 'on' : 'off'})`)
+  }
+
   // --- Luwi 加 (2026-10-20): pull 之后的两笔活, 各自 fail-soft (都不许把一次成功的 pull 变成失败):
   //   ① 对端投在仓库队列里的那几句话 (G1-2 的退路队列)
   //   ② 把**别的设备**的工作区命名空间物化到影子目录 —— 手机上的 `dsh（PC）` 那一组里因此
@@ -2854,6 +3483,8 @@ function applyInner(ctx, config = {}) {
   let liveFallbackNoted = ''
   /** 已经为哪一场说过"从对话账里补了历史"(一轮只打一行日志) */
   let transcriptFillerNoted = ''
+  /** 已经说过"电脑那边的图没取回来"的那几场 (只报一次, 不刷屏) */
+  const mediaNoted = new Set()
   /**
    * 排进仓库队列、还没等到回执的那几句话 (2026-10-20)。
    * 队列是"对端下次拉取才收到", 所以发出去的那一刻拿不到对端会话 id; 回执里带回来的那个 id
@@ -3695,6 +4326,20 @@ function applyInner(ctx, config = {}) {
         }
       }
     }
+    // 2026-11-22 (2.8.1 #50): 折之前先把对端那几条带的图与文件取回来 —— 折进投影的必须是**本机真存在**
+    // 的路径, 门户才画得出图 (它照 `lw-in/` 下的名字取字节, 见 `host-plugin` 的 `/lw-out/in/`)
+    if (peerSpec !== null && peerSpec.proxy === true) {
+      try {
+        const media = await materializeEntryMedia(entries, peerSessionId)
+        entries = media.entries
+        if (media.notes.length > 0 && !mediaNoted.has(peerSessionId)) {
+          mediaNoted.add(peerSessionId)
+          logger.info(`peer: ${peerSessionId} ${media.notes.join('; ')}`)
+        }
+      } catch (error) {
+        warn(`peer: materializing the media of ${peerSessionId} failed: ${messageOf(error)}`)
+      }
+    }
     const folded = proxyEventsFrom(entries, {
       lastSeq: record.lastSeq,
       openTurn: record.openTurn,
@@ -4478,8 +5123,17 @@ function applyInner(ctx, config = {}) {
             // 影子会话: cwd 是影子目录, basename 是 safeSegment 过的名字 (`Mobile-AI-dsh`);
             // 先问注册表要原始标题 (`Mobile-AI\dsh`), 问不到才退回 basename
             : workspaceNameForCwd(session?.header?.cwd) || basename(String(session?.header?.cwd ?? ''))
+        // 2026-11-22 (2.8.1 #50): 附件先传过去, 正文里那一段名单换成对端的暂存路径; 对端收话时
+        // 再搬进它那一场的工作区 `lw-in/`。传不动就整条按原样发 (与老对端一模一样), 并落一句人话
+        const carried = await carryAttachments(text)
+        if (carried.notice !== '') {
+          try {
+            appendProxyEvents(session, proxyNoticeEvents(carried.notice, shadowDevice.name || 'the peer'))
+          } catch { /* 通知落不下就算了: 文字那一条照常发 */ }
+        }
         const answer = await peerRuntime.send({
-          text,
+          text: carried.text,
+          staged: carried.staged,
           target: peerOwned !== ''
             ? { kind: 'session', id: peerOwned }
             : { kind: 'new', id: '', name: deliveryName },
@@ -4634,11 +5288,11 @@ function applyInner(ctx, config = {}) {
     const action = (target === TARGETS.WORKSPACE ? parts[1] : parts[0])?.toLowerCase() || 'status'
     const picked = makeTargetResolver({ sessions: engineFacade, workspace: engineFacade })(target)
     try {
-      if (action === 'help' || (action !== 'status' && action !== 'pull' && action !== 'push' && action !== 'diff' && action !== 'log' && action !== 'peers' && action !== 'doctor' && action !== 'peer')) {
+      if (action === 'help' || (action !== 'status' && action !== 'pull' && action !== 'push' && action !== 'diff' && action !== 'log' && action !== 'peers' && action !== 'doctor' && action !== 'peer' && action !== 'p2p' && action !== 'ask')) {
         return {
           kind: 'success',
           text: [
-            'sync: usage — /sync [status | pull | push | diff | log | peers | peer | doctor | help] · /sync ws <same actions>',
+            'sync: usage — /sync [status | pull | push | diff | log | peers | peer | p2p | ask | doctor | help] · /sync ws <same actions>',
             '  status  show mirror state (default): branch, remote, ahead/behind, dirty, forks',
             '  pull    fetch + merge remote changes (keep-both; confirms first)',
             '  push    mirror + commit + push local changes (confirms first)',
@@ -4646,6 +5300,8 @@ function applyInner(ctx, config = {}) {
             '  log     last commits in the sync repository',
             '  peers   device cards seen in the mirror (names, URLs, device ids)',
             '  peer    the cross-device channel: /sync peer [state] · /sync peer live · /sync peer send <text> [session <id> | workspace <name>]',
+            '  p2p     P2P 传输: /sync p2p [状态] · /sync p2p 开|关 · /sync p2p 确认 <设备 id> · /sync p2p 吊销 <设备 id>（英文 state|on|off|confirm|revoke 也认）',
+            '  ask     终端问答: /sync ask [状态] · /sync ask 关|提示|中继|自动 — 电脑上的问答要不要传到手机、超时按自定义回答继续（英文 off|notify|relay|auto 也认）',
             '  doctor  self-check: where each dsh peer resolves from, profile extraneous packages, git spawn',
             '  ws …    the same actions against the workspace mirror (its own repository, exclude list',
             '          and file size cap; a pull updates or trashes the local files the merge changed)',
@@ -4699,6 +5355,97 @@ function applyInner(ctx, config = {}) {
           }
         }
         return { kind: 'error', text: `sync: unknown peer action ${JSON.stringify(rest[0] ?? '')} (expected state|live|send)` }
+      }
+      // Luwi 加 (2026-11-22): 面板瘦身之后, P2P 那三件 (开关 / 确认换机 / 吊销) 只剩这一条路。
+      // 读面是 `/sync p2p [状态]`; 写面与面板那两下确认走的是**同一批函数** (`applyConfigure` 的
+      // p2p 段 / `p2pConfirmPeer` / `p2pRevokePeer`), 所以从哪边改都落在同一个文件、同一张信任表里。
+      // 动作词中文为主 (`状态` / `开` / `关` / `确认` / `吊销`), 英文 (state/on/off/confirm/revoke) 留作别名
+      if (action === 'p2p') {
+        const rest = target === TARGETS.WORKSPACE ? parts.slice(2) : parts.slice(1)
+        const what = normalizeP2pAction(rest[0])
+        if (what === 'state') {
+          let status
+          try {
+            status = await p2pService.status()
+          } catch (error) {
+            return { kind: 'error', text: `sync: p2p 状态读不出来: ${messageOf(error)}` }
+          }
+          return { kind: 'success', text: renderP2pState(status) }
+        }
+        if (what === 'on' || what === 'off') {
+          const enabled = what === 'on'
+          const result = await applyConfigure(syncConfigFile, { p2p: { enabled } })
+          if (result === null || result.ok !== true) {
+            return { kind: 'error', text: `sync: p2p.enabled 没写进去: ${result?.error ?? '配置没有被写下去'}` }
+          }
+          const changed = Array.isArray(result.changed) ? result.changed.join(', ') : 'p2p.enabled'
+          logger.info(`sync: /sync p2p ${what} wrote ${changed}`)
+          // 插件是挂载时读配置的: 与面板那句同一个口径, 写完要重启 host
+          return { kind: 'success', text: `sync: P2P 已${enabled ? '打开' : '关掉'}（写进去的是 ${changed}）; 重启 host 之后生效` }
+        }
+        if (what === 'confirm') {
+          const deviceId = (rest[1] ?? '').trim()
+          if (deviceId === '') {
+            return { kind: 'error', text: 'sync: /sync p2p 确认 要带上设备 id —— /sync peers 列得出来; /sync p2p 状态 的那一行会点名哪一台在等确认' }
+          }
+          const answer = await p2pConfirmPeer(deviceId)
+          return {
+            kind: answer.ok === true ? 'success' : 'error',
+            text: answer.ok === true
+              ? `sync: 已确认换机 ${deviceId}（节点 ${String(answer.nodeId ?? '').slice(0, 8)}…）, 信任表重新认这一台`
+              : `sync: 确认 ${deviceId} 没成: ${answer.error}`,
+          }
+        }
+        if (what === 'revoke') {
+          const deviceId = (rest[1] ?? '').trim()
+          if (deviceId === '') {
+            return { kind: 'error', text: 'sync: /sync p2p 吊销 要带上设备 id —— /sync peers 列得出来' }
+          }
+          const answer = await p2pRevokePeer(deviceId)
+          return {
+            kind: answer.ok === true ? 'success' : 'error',
+            text: answer.ok === true
+              ? `sync: 已吊销 ${deviceId}（信任表从此拒它; git 同步不受影响）`
+              : `sync: 吊销 ${deviceId} 没成: ${answer.error}`,
+          }
+        }
+        return { kind: 'error', text: `sync: 不认识 p2p 的这个动作 ${JSON.stringify(rest[0] ?? '')}（可用: 状态 | 开 | 关 | 确认 <设备 id> | 吊销 <设备 id>; 英文 state|on|off|confirm|revoke 也认）` }
+      }
+      // Luwi 加 (2026-11-22 终端问答): `/sync ask [状态|关|提示|中继|自动]`
+      //   关   = 与今天一样 (电脑上弹卡, 手机看不见)
+      //   提示 = 传过去看得见, 但要回电脑上答
+      //   中继 = 缺省: 传过去 + 手机上能答 + 超时按自定义回答继续
+      //   自动 = 不问, 直接按自定义回答继续
+      // 写面与面板/JSON 同一个文件 (`applyConfigure` 的 ask 段), 写完重启 host 生效
+      if (action === 'ask') {
+        if (controller) {
+          return { kind: 'error', text: 'sync: 问答中继只在电脑那一侧成立（手机这一侧没有要接管的问答卡片）' }
+        }
+        const rest = target === TARGETS.WORKSPACE ? parts.slice(2) : parts.slice(1)
+        const what = normalizeAskAction(rest[0])
+        if (what === 'state') {
+          return {
+            kind: 'success',
+            text: renderAskState(askSpec, {
+              pending: askRelayOn ? askRelay.openCount() : 0,
+              answered: askRelay.counters.answered + askRelay.counters.auto,
+              expired: askRelay.counters.expired,
+              lastSessionId: askRelay.last.sessionId,
+            }),
+          }
+        }
+        if (what === 'off' || what === 'notify' || what === 'relay' || what === 'auto') {
+          const result = await applyConfigure(syncConfigFile, { ask: { mode: what } })
+          if (result === null || result.ok !== true) {
+            return { kind: 'error', text: `sync: ask.mode 没写进去: ${result?.error ?? '配置没有被写下去'}` }
+          }
+          logger.info(`sync: /sync ask ${what} wrote ${Array.isArray(result.changed) ? result.changed.join(', ') : 'ask.mode'}`)
+          return {
+            kind: 'success',
+            text: `sync: 问答已切成 ${what}（写进去的是 ${Array.isArray(result.changed) ? result.changed.join(', ') : 'ask.mode'}）; 重启 host 之后生效`,
+          }
+        }
+        return { kind: 'error', text: `sync: 不认识 ask 的这个动作 ${JSON.stringify(rest[0] ?? '')}（可用: 状态 | 关 | 提示 | 中继 | 自动; 英文 state|off|notify|relay|auto 也认）` }
       }
       if (action === 'status') {
         const status = await active.status()
@@ -4844,6 +5591,13 @@ function applyInner(ctx, config = {}) {
     const routeLine = `路由: 面板 ${routeState.panel} 条 · 对端 ${routeState.peer} 条${routeState.error === '' ? '' : ` · ${routeState.error}`}`
     report.notes.push(routeLine)
     if (routeState.panel === 0 || routeState.error !== '') report.warnings.push(routeLine)
+    // 2026-11-22 (终端问答): 中继装没装上、此刻在等几件
+    if (!controller) {
+      const waiting = askRelayOn ? askRelay.openCount() : 0
+      report.notes.push(`问答: ${askSpec.mode} · 等 ${Math.round(askSpec.waitMs / 1000)}s · 终端提示 ${askSpec.brief ? '开' : '关'} · 此刻在等 ${waiting}`)
+      if (askSpec.mode !== 'off' && !askRelayOn) report.warnings.push('问答中继没装上: 对端通道关着 (peer.enabled / peer.token)')
+      if (askRelayOn && !liveSpec.enabled) report.warnings.push('问答中继开着但 live.enabled 是关的: 手机上不会出现那一行问题')
+    }
     return report
   }
 
