@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Peer routes opt out of the host's browser-session gate; the reverse repair runs on an adaptive cadence
+  (2026-11-29, owner: "有没有一劳永逸的办法, 每次都要手动连接").** Two separate regressions made the phone's
+  terminal page unable to reach this PC:
+  - dsh's `@deepseek-ai/dsh-host-webserver` (desktop build 2026-11-23) now applies a per-route auth policy,
+    `auth ?? 'required'`, which answers a request without the host's browser session cookie with
+    `401 unauthorized` **before** the handler runs. The phone only sends `Authorization: Bearer <peer.token>`,
+    so every `/luwi-sync/peer/*` call was refused. The peer routes now declare `auth: 'anonymous'`; their own
+    gates are untouched (bearer comparison inside the handler, `isLocalRequest` for `peer-live`), so a LAN
+    caller or a wrong token still gets 403/401 from the plugin itself.
+  - The desktop host hardcodes `--port 0`, so every restart picks a new loopback port, while the old
+    `adb reverse` re-check ran on a fixed 60 s tick and its mount pass usually found no `webServer.port` yet
+    (it returned early on 0) — the phone then waited up to a minute and the owner ran `lw-peer-reverse.ps1`
+    by hand. The tick now picks its own delay: `REVERSE_FAST_SECONDS` (2 s) while the port is unknown, after
+    a repair (to confirm it stuck), or after a failure; `peer.reverseCheckSeconds` (default **10 s**, was
+    60 s, floor 2 s) once the entry is correct. Repeated identical failures log once instead of every tick.
+  Tests: `test/reverse-cadence.test.mjs` (source invariants for both fixes) plus the six `test/lw-reverse.test.mjs`
+  cases.
+
 ## [0.4.5] - 2026-11-22
 
 ### Added
