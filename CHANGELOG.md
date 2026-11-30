@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 账本落盘与恢复都带上 `localOwned`（两边从前都是白名单重建，这个键会被悄悄丢掉）。
   - 判据 `test/luwi-peer-proxy-wiring.test.mjs`: "主人发话的那一场 (localOwned) 不许被接管换掉"。
 
+- **电脑发回来的图片与文件真的落进手机 (2026-11-30).** `carryAttachments` / `materializeEntryMedia`
+  两侧都拿 `process.env.HOME` 定本机那条 `lw-in/`: 安卓上这个变量不可靠 (真机拿到的是
+  `C:Users30216` 这种继承来的怪值)，于是电脑那头发来的图一份都落不下来，附件段里写的还是电脑的路径，
+  手机上只看得到一行路径。改成与 `peer-media.json` 同一条根 (`$DSH_HOME`, 缺省 `~/.dsh`)。
+
 ### Changed
 
 - **Peer routes opt out of the host's browser-session gate; the reverse repair runs on an adaptive cadence

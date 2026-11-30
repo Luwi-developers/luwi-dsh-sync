@@ -2723,8 +2723,12 @@ function applyInner(ctx, config = {}) {
     const { paths } = stripAttach(text)
     if (paths.length === 0) return { text, staged: [], notice: '' }
     const home = typeof process.env.HOME === 'string' && process.env.HOME !== '' ? process.env.HOME : ''
-    if (home === '') return { text, staged: [], notice: '本机的 lw-in 目录定位不到, 图片与文件没有传过去' }
-    const root = resolve(join(home, 'lw-in'))
+    // 2026-11-30 (2.8.1 终端收发): 本机那条 lw-in 从前按 `$HOME` 定位 —— 安卓上它不可靠
+    // (真机上拿到的是 `C:Users30216` 这种继承来的怪值), 于是手机发出去的那几份一份都传不动。
+    // 与 `peer-media.json` 同一条根: `$DSH_HOME`
+    const lwInHome = configHome !== '' ? configHome : home
+    if (lwInHome === '') return { text, staged: [], notice: '本机的 lw-in 目录定位不到, 图片与文件没有传过去' }
+    const root = resolve(join(lwInHome, 'lw-in'))
     const mapping = new Map()
     const staged = []
     /** 传不动的那几份 */
@@ -2829,10 +2833,13 @@ function applyInner(ctx, config = {}) {
     const withMedia = list.filter(entry => Array.isArray(entry?.media) && entry.media.length > 0)
     if (withMedia.length === 0) return { entries: list, changed, notes }
     const home = typeof process.env.HOME === 'string' && process.env.HOME !== '' ? process.env.HOME : ''
-    if (home === '') {
+    // 2026-11-30 (2.8.1 终端收发): 理由同 carryAttachments —— 安卓上的 `$HOME` 不可靠,
+    // 取回目录按 `$DSH_HOME` 定 (与 `peer-media.json` 同一条根)
+    const lwInHome = configHome !== '' ? configHome : home
+    if (lwInHome === '') {
       return { entries: list, changed, notes: ['本机的 lw-in 目录定位不到, 电脑那边的图片与文件没有取回来'] }
     }
-    const root = resolve(join(home, 'lw-in'))
+    const root = resolve(join(lwInHome, 'lw-in'))
     const device = String(shadowDevice.id ?? '').replace(/[^0-9A-Za-z._-]/gu, '').slice(0, 8) || 'peer'
     const ledger = await readMediaLedger()
     let missing = 0
