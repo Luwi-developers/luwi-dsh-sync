@@ -517,6 +517,15 @@ const TOOL_TEXT = {
 const MAX_RETIRED_PROXIES = 200
 
 /**
+ * 折入的轮号起点 (2026-11-30, 2.8.1 终端收发)。
+ *
+ * 宿主给自己那一场编号从 1 起, 而主人发话那一场往往已经开过并结束了 turn 1 ——
+ * 折入的回答若沿用 turn 1, 客户端把它当成"早结束的那一轮"而不画 (会话文件里有, 屏上空白)。
+ * 100 远高于一场对话里宿主自编的轮数, 又不至于溢出
+ */
+const FOLDED_TURN_FLOOR = 100
+
+/**
  * 单场会话日志的同步上限 (字节)。
  *
  * 一场聊了几百轮的会话能长到好几 MB, 而它每说一句就变一次 —— API 推送每趟都要重传整份,
@@ -4355,7 +4364,11 @@ function applyInner(ctx, config = {}) {
     const folded = proxyEventsFrom(entries, {
       lastSeq: record.lastSeq,
       openTurn: record.openTurn,
-      turnCounter: record.turnCounter,
+      // 2026-11-30 (2.8.1 终端收发): 折进来的轮号必须**排在本场所有轮之后** ——
+      // 真机上主人发话那一场自己开过 turn 1 并已 turn/end, 折入的回答若也用 turn 1,
+      // 客户端把它当"那一轮早就结束了", 于是会话文件里有回答、屏上一片空白
+      // (退出重进才看得见, 或者永远看不见)。这里给一个远高于宿主自编号的起点
+      turnCounter: Math.max(record.turnCounter, maxTurnOf(localSession), FOLDED_TURN_FLOOR),
       pendingTexts: record.pendingTexts,
     })
     record.lastSeq = folded.lastSeq
