@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-11-30
+
+### Fixed
+
+- **手机终端里发出去的话，回答折回主人正看着的那一场 (2026-11-30, 2.8.1 终端收发).**
+  真机症状: 在 `luwi终端` 里说一句，屏幕上一直等不到回答，退出重进才可能看见。查下来是两件事叠在一起:
+  `agent/pre-step` 把**主人发话的那一场**登记成投影之后没有落盘，紧接着 `reconcileProjections`
+  见到这一场的游标还是 0（这一句刚发出去，一个对端事件都还没折进来），就按"空投影"去接管同名更全的副本 ——
+  于是它把主人那一场退役、换成另开的一场，回答全折进了他看不见的那一场。
+  - `agent/pre-step` 登记时多写 `localOwned: true`（这一场是主人发话的，不是替对端造的），并当场
+    `persistProxyState()`（从前只活在内存里，重挂就丢）。
+  - `reconcileProjections` 的"游标 0 就找更全的接管"只对**不是** `localOwned` 的场生效。
+  - 账本落盘与恢复都带上 `localOwned`（两边从前都是白名单重建，这个键会被悄悄丢掉）。
+  - 判据 `test/luwi-peer-proxy-wiring.test.mjs`: "主人发话的那一场 (localOwned) 不许被接管换掉"。
+
 ### Changed
 
 - **Peer routes opt out of the host's browser-session gate; the reverse repair runs on an adaptive cadence

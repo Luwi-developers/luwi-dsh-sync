@@ -3571,6 +3571,9 @@ function applyInner(ctx, config = {}) {
           running: value?.running === true,
           // 老账本没有这一个: 它消费过的是 v1 那版条目 (只有用户那几句), 于是下一轮会被重做
           snapshotV: Number.isFinite(value?.snapshotV) ? Number(value.snapshotV) : LIVE_SNAPSHOT_VERSION_LEGACY,
+          // 2026-11-30 (2.8.1 终端收发): 主人发话的那一场 —— 重挂之后还得认得它,
+          // 否则 `reconcileProjections` 会把它当"空投影"接管掉 (回答就折进另一场了)
+          localOwned: value?.localOwned === true,
         })
         proxyLocalIds.add(localId)
       }
@@ -3903,6 +3906,8 @@ function applyInner(ctx, config = {}) {
           revision: value.revision,
           running: value.running === true,
           snapshotV,
+          // 2026-11-30 (2.8.1 终端收发): 落盘要带上「这是主人发话那一场」的记号
+          localOwned: value.localOwned === true,
         }
       }
       const shadows = {}
@@ -4743,7 +4748,7 @@ function applyInner(ctx, config = {}) {
       // 账上那份还在 (冷会话也算): 空的才找更全的, 有内容就只收不比它全的同名副本
       if (localId !== '' && (ownSession !== null || have.has(localId))) {
         if (shadow === undefined) continue
-        if (ownSeq === 0) {
+        if (ownSeq === 0 && record.localOwned !== true) {
           // 空的这一份多半是"重挂时新开的那一场": 真正折过的那份还在归档集里
           if ((await unarchiveRetiredCopies(peerSessionId)) > 0) {
             listed = await listLocalSessionRows()
@@ -5145,6 +5150,11 @@ function applyInner(ctx, config = {}) {
           if (shadowSession !== undefined && opened !== '') {
             // 登记成投影: revision -1 逼下一趟刷新去取一次快照; snapshotV 0 = 只记版本, 不重做一场;
             // pendingTexts 让对端回声回来这一句时被认掉一次 (不重复落)
+            //
+            // `localOwned` (2026-11-30, 2.8.1 终端收发): 这一场是**主人在终端里发话的那一场**,
+            // 不是本机替对端新造的投影。`reconcileProjections` 见到「游标还是 0」时会去找同名
+            // 更全的一份来接管 —— 从前它会把这一场退役掉、换成另开的一场, 于是回答折进了主人
+            // 看不见的那一场 (真机症状: 终端里说完一句, 屏幕上永远等不到回答)
             proxyRegistry.set(`${shadowDevice.id}|${opened}`, {
               localId,
               lastSeq: 0,
@@ -5155,8 +5165,11 @@ function applyInner(ctx, config = {}) {
               revision: -1,
               running: false,
               snapshotV: 0,
+              localOwned: true,
             })
             proxyLocalIds.add(localId)
+            // 落盘: 重挂 / 进程被杀之后这一条还在, 下一趟接上的仍是同一场 (从前只靠内存)
+            void persistProxyState()
             logger.info(`peer: the shadow session ${localId} now projects ${opened} on ${shadowDevice.name || 'the peer'}`)
           } else if ((shadowSession !== undefined || localCopy) && via === 'queue') {
             // 排进仓库队列 = **发出去了**, 只是要等对端下一次拉取 (手机是拉模式, 这一档是常态)。
