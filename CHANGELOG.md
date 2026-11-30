@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **终端提示写明附件段的写法 (2026-11-30).** 从前只说"发图与发文件照旧 (附件段)"，电脑那头得自己猜；
   现在把 `[附件 N 个, 图片用 read_image 打开]` 加 `1. <绝对路径>` 的格式直接给出来，一次就能发对。
 
+- **终端气泡里那段英文权限通知 (2026-11-30).** dsh 在审批策略变化后把 `The user changed the approval policy from … to ….` 并进下一条用户消息 (`source.kind` 仍是 `user`)，手机终端的气泡里于是多出一段英文。快照折叠与 pre-step 本地那两处各剥一次，画的、转发的、回声去重用的都是同一句干净的话。
+
 ### Changed
 
 - **Peer routes opt out of the host's browser-session gate; the reverse repair runs on an adaptive cadence
